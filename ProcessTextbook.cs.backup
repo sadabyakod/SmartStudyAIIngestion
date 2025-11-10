@@ -1,0 +1,845 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Text;
+using System.Text.Json;
+using System.Threading.Tasks;
+using Microsoft.Azure.Functions.Worker;
+using Microsoft.Extensions.Logging;
+using Microsoft.EntityFrameworkCore;
+using UglyToad.PdfPig;
+using UglyToad.PdfPig.Content;
+using Azure.Storage.Blobs;
+using System.Text.RegularExpressions;
+
+namespace StudyAIIngestion
+{
+    public class ProcessTextbook
+    {
+        private readonly ILogger _logger;
+
+        public ProcessTextbook(ILoggerFactory loggerFactory)
+        {
+            _logger = loggerFactory.CreateLogger<ProcessTextbook>();
+        }
+
+        [Function("ProcessTextbook")]
+        public async Task Run(
+            [BlobTrigger("textbooks/{name}", Connection = "AzureWebJobsStorage")] Stream fileStream,
+            string name)
+        {
+            _logger.LogInformation($"✅ Processing started for blob: {name}");
+            
+            try
+            {
+                // Extract metadata from file name → Example: "10_Math_RealNumbers.pdf"
+                var fileMetadata = ExtractFileMetadata(name);
+                _logger.LogInformation($"📊 Metadata - Class: {fileMetadata.Class}, Subject: {fileMetadata.Subject}, Chapter: {fileMetadata.Chapter}");
+
+                // STEP 1: Load blob → parse pages → build PageBlocks
+                var pageBlocks = await ParseDocumentPages(fileStream, name, log);
+                if (pageBlocks.Count == 0)
+                {
+                    _logger.LogError($"❌ No page blocks extracted from: {name}");
+                    return;
+                }
+                _logger.LogInformation($"� Extracted {pageBlocks.Count} page blocks from {name}");
+
+                // STEP 2: Run SemanticChunker
+                var semanticChunks = await RunSemanticChunker(pageBlocks, fileMetadata, log);
+                if (semanticChunks.Count == 0)
+                {
+                    _logger.LogError($"❌ No semantic chunks generated for: {name}");
+                    return;
+                }
+                _logger.LogInformation($"� Generated {semanticChunks.Count} semantic chunks");
+
+                // STEP 3: Upsert to Pinecone (Mock implementation for now)
+                var pineconeVectors = await GenerateAndUpsertVectors(semanticChunks, fileMetadata, name, log);
+                _logger.LogInformation($"� Upserted {pineconeVectors.Count} vectors to Pinecone");
+
+                // STEP 4: Write metadata to Azure SQL within execution strategy
+                await WriteMetadataToSQL(fileMetadata, semanticChunks, pineconeVectors, name, log);
+                _logger.LogInformation($"💾 Saved metadata to Azure SQL");
+
+                // STEP 5: Write normalized chunks and assets to Blob for cold storage
+                await WriteToChunkStorage(semanticChunks, pageBlocks, name, log);
+                _logger.LogInformation($"�️ Saved normalized chunks to cold storage");
+
+                _logger.LogInformation($"✅ Successfully completed processing for: {name}");
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, $"❌ Error processing textbook {name}: {ex.Message}");
+                throw;
+            }
+        }
+
+        // STEP 1: Parse document pages into structured PageBlocks
+        private static async Task<List<PageBlock>> ParseDocumentPages(Stream fileStream, string fileName, ILogger log)
+        {
+            var pageBlocks = new List<PageBlock>();
+            
+            try
+            {
+                using var ms = new MemoryStream();
+                await fileStream.CopyToAsync(ms);
+                ms.Position = 0;
+
+                using var document = PdfDocument.Open(ms);
+                
+                foreach (var page in document.GetPages())
+                {
+                    var pageBlock = new PageBlock
+                    {
+                        PageNumber = page.Number,
+                        Text = ExtractTextFromPage(page),
+                        Images = ExtractImagesFromPage(page, log),
+                        Width = (double)page.Width,
+                        Height = (double)page.Height
+                    };
+
+                    // Apply OCR if needed (text is sparse or contains many images)
+                    if (RequiresOCR(pageBlock))
+                    {
+                        pageBlock = await ApplyOCRToPage(pageBlock, log);
+                    }
+
+                    pageBlocks.Add(pageBlock);
+                    _logger.LogInformation($"📄 Processed page {page.Number}: {pageBlock.Text.Length} chars, {pageBlock.Images.Count} images");
+                }
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, $"Error parsing pages from {fileName}");
+                throw;
+            }
+
+            return pageBlocks;
+        }
+
+        private static string ExtractTextFromPage(Page page)
+        {
+            try
+            {
+                return page.Text ?? string.Empty;
+            }
+            catch
+            {
+                return string.Empty;
+            }
+        }
+
+        private static List<ImageAsset> ExtractImagesFromPage(Page page, ILogger log)
+        {
+            var images = new List<ImageAsset>();
+            
+            try
+            {
+                // Extract images from PDF page (simplified implementation)
+                // In a real implementation, you'd extract actual image data
+                var imageCount = page.GetImages()?.Count() ?? 0;
+                
+                for (int i = 0; i < imageCount; i++)
+                {
+                    images.Add(new ImageAsset
+                    {
+                        Id = Guid.NewGuid().ToString(),
+                        PageNumber = page.Number,
+                        Index = i,
+                        Description = $"Image {i + 1} from page {page.Number}",
+                        ExtractedAt = DateTime.UtcNow
+                    });
+                }
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, $"Failed to extract images from page {page.Number}");
+            }
+
+            return images;
+        }
+
+        private static bool RequiresOCR(PageBlock pageBlock)
+        {
+            // Simple heuristic: if text is very short but we have images, might need OCR
+            return pageBlock.Text.Length < 100 && pageBlock.Images.Count > 0;
+        }
+
+        private static async Task<PageBlock> ApplyOCRToPage(PageBlock pageBlock, ILogger log)
+        {
+            // Mock OCR implementation - in real scenario, use Azure Computer Vision or similar
+            _logger.LogInformation($"🔍 Applying OCR to page {pageBlock.PageNumber}");
+            
+            await Task.Delay(100); // Simulate OCR processing time
+            
+            if (pageBlock.Images.Count > 0)
+            {
+                pageBlock.Text += $"\n[OCR PROCESSED: Found {pageBlock.Images.Count} images with potential text content]";
+            }
+            
+            return pageBlock;
+        }
+
+        // STEP 2: Run SemanticChunker on PageBlocks
+        private static async Task<List<SemanticChunk>> RunSemanticChunker(List<PageBlock> pageBlocks, FileMetadata metadata, ILogger log)
+        {
+            var chunks = new List<SemanticChunk>();
+            
+            try
+            {
+                // Combine all page text for semantic analysis
+                var fullText = string.Join("\n\n", pageBlocks.Select(p => p.Text));
+                
+                // Apply semantic chunking logic
+                var textChunks = CreateSemanticChunks(fullText, log);
+                
+                int chunkIndex = 0;
+                foreach (var textChunk in textChunks)
+                {
+                    var semanticChunk = new SemanticChunk
+                    {
+                        Id = Guid.NewGuid().ToString(),
+                        Index = chunkIndex,
+                        Text = textChunk,
+                        Metadata = new ChunkMetadata
+                        {
+                            Class = metadata.Class,
+                            Subject = metadata.Subject,
+                            Chapter = metadata.Chapter,
+                            FileName = metadata.FileName,
+                            ChunkType = DetermineChunkType(textChunk),
+                            WordCount = textChunk.Split(' ', StringSplitOptions.RemoveEmptyEntries).Length,
+                            PageNumbers = DeterminePageNumbers(textChunk, pageBlocks)
+                        },
+                        CreatedAt = DateTime.UtcNow
+                    };
+                    
+                    chunks.Add(semanticChunk);
+                    chunkIndex++;
+                }
+                
+                _logger.LogInformation($"🧠 Created {chunks.Count} semantic chunks with enhanced metadata");
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "Error in semantic chunking");
+                throw;
+            }
+            
+            return chunks;
+        }
+
+        private static List<string> CreateSemanticChunks(string text, ILogger log)
+        {
+            var chunks = new List<string>();
+            
+            try
+            {
+                // First, try to identify major sections (chapters, topics, etc.)
+                var sections = SplitIntoSections(text, log);
+                
+                foreach (var section in sections)
+                {
+                    // For each section, create semantic chunks based on paragraphs and sentences
+                    var sectionChunks = ProcessSection(section, log);
+                    chunks.AddRange(sectionChunks);
+                }
+                
+                _logger.LogInformation($"🔍 Created {chunks.Count} semantic chunks from {sections.Count} sections");
+                return chunks;
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning($"⚠️ Semantic chunking failed, falling back to paragraph-based chunking: {ex.Message}");
+                return FallbackToSimpleChunking(text);
+            }
+        }
+
+        private static List<string> SplitIntoSections(string text, ILogger log)
+        {
+            var sections = new List<string>();
+            
+            // Common section indicators in textbooks
+            var sectionPatterns = new[]
+            {
+                @"(?i)^Chapter\s+\d+.*$",           // Chapter 1, Chapter 2, etc.
+                @"(?i)^Unit\s+\d+.*$",             // Unit 1, Unit 2, etc.
+                @"(?i)^Section\s+\d+.*$",          // Section 1.1, Section 2.3, etc.
+                @"(?i)^\d+\.\s+[A-Z].*$",          // 1. Introduction, 2. Methods, etc.
+                @"(?i)^[A-Z][A-Z\s]{10,}$"        // ALL CAPS HEADINGS
+            };
+            
+            var lines = text.Split('\n', StringSplitOptions.RemoveEmptyEntries);
+            var currentSection = new StringBuilder();
+            bool foundSections = false;
+            
+            foreach (var line in lines)
+            {
+                var trimmedLine = line.Trim();
+                if (string.IsNullOrEmpty(trimmedLine)) continue;
+                
+                // Check if this line is a section header
+                bool isSectionHeader = sectionPatterns.Any(pattern => 
+                    System.Text.RegularExpressions.Regex.IsMatch(trimmedLine, pattern));
+                
+                if (isSectionHeader && currentSection.Length > 0)
+                {
+                    // Save the previous section
+                    var sectionText = currentSection.ToString().Trim();
+                    if (sectionText.Length > 100) // Only keep substantial sections
+                    {
+                        sections.Add(sectionText);
+                        foundSections = true;
+                    }
+                    currentSection.Clear();
+                }
+                
+                currentSection.AppendLine(line);
+            }
+            
+            // Add the last section
+            if (currentSection.Length > 0)
+            {
+                var sectionText = currentSection.ToString().Trim();
+                if (sectionText.Length > 100)
+                {
+                    sections.Add(sectionText);
+                }
+            }
+            
+            // If no clear sections found, split by large paragraphs
+            if (!foundSections || sections.Count == 0)
+            {
+                _logger.LogInformation("📝 No clear sections found, splitting by paragraphs");
+                sections = SplitByParagraphs(text);
+            }
+            
+            _logger.LogInformation($"📚 Identified {sections.Count} major sections");
+            return sections;
+        }
+
+        private static List<string> SplitByParagraphs(string text)
+        {
+            // Split by double newlines (paragraph breaks)
+            var paragraphs = text.Split(new[] { "\n\n", "\r\n\r\n" }, StringSplitOptions.RemoveEmptyEntries);
+            var sections = new List<string>();
+            var currentSection = new StringBuilder();
+            
+            foreach (var paragraph in paragraphs)
+            {
+                var trimmedParagraph = paragraph.Trim();
+                if (string.IsNullOrEmpty(trimmedParagraph)) continue;
+                
+                // If adding this paragraph would make the section too long, start a new section
+                if (currentSection.Length > 0 && currentSection.Length + trimmedParagraph.Length > 2000)
+                {
+                    sections.Add(currentSection.ToString().Trim());
+                    currentSection.Clear();
+                }
+                
+                currentSection.AppendLine(trimmedParagraph);
+            }
+            
+            // Add the last section
+            if (currentSection.Length > 0)
+            {
+                sections.Add(currentSection.ToString().Trim());
+            }
+            
+            return sections;
+        }
+
+        private static List<string> ProcessSection(string section, ILogger log)
+        {
+            var chunks = new List<string>();
+            
+            // Split section into sentences for better semantic boundaries
+            var sentences = SplitIntoSentences(section);
+            var currentChunk = new StringBuilder();
+            
+            foreach (var sentence in sentences)
+            {
+                var trimmedSentence = sentence.Trim();
+                if (string.IsNullOrEmpty(trimmedSentence)) continue;
+                
+                // Check if adding this sentence would exceed our target chunk size
+                if (currentChunk.Length > 0 && currentChunk.Length + trimmedSentence.Length > 800)
+                {
+                    // Try to find a good breaking point
+                    var chunkText = currentChunk.ToString().Trim();
+                    if (chunkText.Length > 200) // Only keep substantial chunks
+                    {
+                        chunks.Add(chunkText);
+                    }
+                    currentChunk.Clear();
+                }
+                
+                currentChunk.Append(trimmedSentence);
+                if (!trimmedSentence.EndsWith(".") && !trimmedSentence.EndsWith("!") && !trimmedSentence.EndsWith("?"))
+                {
+                    currentChunk.Append(". ");
+                }
+                else
+                {
+                    currentChunk.Append(" ");
+                }
+            }
+            
+            // Add the last chunk
+            if (currentChunk.Length > 0)
+            {
+                var chunkText = currentChunk.ToString().Trim();
+                if (chunkText.Length > 200)
+                {
+                    chunks.Add(chunkText);
+                }
+            }
+            
+            return chunks;
+        }
+
+        private static List<string> SplitIntoSentences(string text)
+        {
+            // Simple sentence splitting - can be enhanced with more sophisticated NLP
+            var sentences = new List<string>();
+            var sentenceEnders = new[] { ". ", "! ", "? ", ".\n", "!\n", "?\n" };
+            
+            var currentSentence = new StringBuilder();
+            var lines = text.Split('\n');
+            
+            foreach (var line in lines)
+            {
+                var words = line.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+                
+                foreach (var word in words)
+                {
+                    currentSentence.Append(word + " ");
+                    
+                    // Check if this word ends a sentence
+                    if (word.EndsWith(".") || word.EndsWith("!") || word.EndsWith("?"))
+                    {
+                        // Avoid breaking on abbreviations and numbers
+                        if (!IsAbbreviation(word) && currentSentence.Length > 20)
+                        {
+                            sentences.Add(currentSentence.ToString().Trim());
+                            currentSentence.Clear();
+                        }
+                    }
+                }
+                
+                // End of line might be end of sentence
+                if (currentSentence.Length > 0)
+                {
+                    currentSentence.Append("\n");
+                }
+            }
+            
+            // Add the last sentence
+            if (currentSentence.Length > 0)
+            {
+                sentences.Add(currentSentence.ToString().Trim());
+            }
+            
+            return sentences.Where(s => !string.IsNullOrWhiteSpace(s) && s.Length > 10).ToList();
+        }
+
+        private static bool IsAbbreviation(string word)
+        {
+            // Common abbreviations that shouldn't trigger sentence breaks
+            var abbreviations = new[] { "Dr.", "Mr.", "Mrs.", "Ms.", "Prof.", "etc.", "i.e.", "e.g.", "vs.", "Fig.", "p.", "pp." };
+            return abbreviations.Any(abbr => word.EndsWith(abbr, StringComparison.OrdinalIgnoreCase));
+        }
+
+        private static List<string> FallbackToSimpleChunking(string text)
+        {
+            // Fallback to paragraph-based chunking if semantic chunking fails
+            var chunks = new List<string>();
+            var paragraphs = text.Split(new[] { "\n\n", "\r\n\r\n" }, StringSplitOptions.RemoveEmptyEntries);
+            
+            foreach (var paragraph in paragraphs)
+            {
+                var trimmedParagraph = paragraph.Trim();
+                if (trimmedParagraph.Length > 100) // Only keep substantial paragraphs
+                {
+                    // If paragraph is too long, split it
+                    if (trimmedParagraph.Length > 1500)
+                    {
+                        var sentences = trimmedParagraph.Split('.', StringSplitOptions.RemoveEmptyEntries);
+                        var currentChunk = new StringBuilder();
+                        
+                        foreach (var sentence in sentences)
+                        {
+                            if (currentChunk.Length + sentence.Length > 1000 && currentChunk.Length > 0)
+                            {
+                                chunks.Add(currentChunk.ToString().Trim() + ".");
+                                currentChunk.Clear();
+                            }
+                            currentChunk.Append(sentence.Trim() + ". ");
+                        }
+                        
+                        if (currentChunk.Length > 0)
+                        {
+                            chunks.Add(currentChunk.ToString().Trim());
+                        }
+                    }
+                    else
+                    {
+                        chunks.Add(trimmedParagraph);
+                    }
+                }
+            }
+            
+            return chunks;
+        }
+
+        // Helper methods for the comprehensive pipeline
+        private static FileMetadata ExtractFileMetadata(string fileName)
+        {
+            var parts = Path.GetFileNameWithoutExtension(fileName).Split('_');
+            return new FileMetadata
+            {
+                FileName = fileName,
+                Class = parts.Length > 0 ? parts[0] : "Unknown",
+                Subject = parts.Length > 1 ? parts[1] : "Unknown",
+                Chapter = parts.Length > 2 ? parts[2] : "Unknown"
+            };
+        }
+
+        private static string DetermineChunkType(string text)
+        {
+            if (Regex.IsMatch(text, @"(?i)^(chapter|unit|section)\s+\d+", RegexOptions.Multiline))
+                return "Header";
+            if (text.Contains("?") && text.Split('?').Length > 2)
+                return "Questions";
+            if (Regex.IsMatch(text, @"\d+\.\s|\w\)\s", RegexOptions.Multiline))
+                return "List";
+            if (text.Length > 1000)
+                return "Content";
+            return "Paragraph";
+        }
+
+        private static List<int> DeterminePageNumbers(string chunkText, List<PageBlock> pageBlocks)
+        {
+            var pageNumbers = new List<int>();
+            
+            // Simple heuristic: find which pages contain parts of this chunk text
+            foreach (var page in pageBlocks)
+            {
+                if (page.Text.Contains(chunkText.Substring(0, Math.Min(100, chunkText.Length))))
+                {
+                    pageNumbers.Add(page.PageNumber);
+                }
+            }
+            
+            return pageNumbers.Any() ? pageNumbers : new List<int> { 1 };
+        }
+
+        // STEP 3: Generate embeddings and upsert to Pinecone
+        private static async Task<List<PineconeVector>> GenerateAndUpsertVectors(List<SemanticChunk> chunks, FileMetadata metadata, string fileName, ILogger log)
+        {
+            var vectors = new List<PineconeVector>();
+            
+            try
+            {
+                foreach (var chunk in chunks)
+                {
+                    // Generate embedding (mock implementation)
+                    var embedding = await GenerateEmbedding(chunk.Text, log);
+                    
+                    var vector = new PineconeVector
+                    {
+                        Id = chunk.Id,
+                        Values = embedding,
+                        Metadata = new Dictionary<string, object>
+                        {
+                            { "class", chunk.Metadata.Class },
+                            { "subject", chunk.Metadata.Subject },
+                            { "chapter", chunk.Metadata.Chapter },
+                            { "fileName", fileName },
+                            { "chunkIndex", chunk.Index },
+                            { "chunkType", chunk.Metadata.ChunkType },
+                            { "wordCount", chunk.Metadata.WordCount },
+                            { "pageNumbers", string.Join(",", chunk.Metadata.PageNumbers) },
+                            { "textPreview", chunk.Text.Length > 200 ? chunk.Text.Substring(0, 200) + "..." : chunk.Text }
+                        }
+                    };
+                    
+                    vectors.Add(vector);
+                }
+                
+                // Mock Pinecone upsert
+                await UpsertToPinecone(vectors, log);
+                _logger.LogInformation($"📤 Successfully upserted {vectors.Count} vectors to Pinecone");
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "Error generating vectors for Pinecone");
+                throw;
+            }
+            
+            return vectors;
+        }
+
+        private static async Task<List<float>> GenerateEmbedding(string text, ILogger log)
+        {
+            // Mock embedding generation - replace with actual OpenAI/Azure OpenAI call
+            await Task.Delay(50);
+            var random = new Random();
+            return Enumerable.Range(0, 1536).Select(_ => (float)random.NextDouble()).ToList();
+        }
+
+        private static async Task UpsertToPinecone(List<PineconeVector> vectors, ILogger log)
+        {
+            // Mock Pinecone upsert - replace with actual Pinecone API call
+            await Task.Delay(200);
+            _logger.LogInformation($"Mock: Upserted {vectors.Count} vectors to Pinecone");
+        }
+
+        // STEP 4: Write metadata to Azure SQL with execution strategy
+        private static async Task WriteMetadataToSQL(FileMetadata metadata, List<SemanticChunk> chunks, List<PineconeVector> vectors, string fileName, ILogger log)
+        {
+            try
+            {
+                // Mock SQL operations - replace with actual Entity Framework context
+                await SimulateExecutionStrategy(async () =>
+                {
+                    _logger.LogInformation("💾 Starting SQL transaction...");
+                    
+                    // Create UploadedFile record
+                    var uploadedFile = new UploadedFile
+                    {
+                        FileName = fileName,
+                        FilePath = $"blob://textbooks/{fileName}",
+                        UploadDate = DateTime.UtcNow,
+                        EmbeddingDimension = 1536,
+                        EmbeddingVector = $"MultipleChunks_{vectors.Count}",
+                        Class = metadata.Class,
+                        Subject = metadata.Subject,
+                        Chapter = metadata.Chapter,
+                        TotalChunks = chunks.Count,
+                        ProcessingStatus = "Completed"
+                    };
+                    
+                    // Mock saving uploaded file
+                    await Task.Delay(100);
+                    _logger.LogInformation($"📝 Created UploadedFile record for {fileName}");
+                    
+                    // Create SyllabusChunk records
+                    foreach (var chunk in chunks)
+                    {
+                        var syllabusChunk = new SyllabusChunk
+                        {
+                            Subject = chunk.Metadata.Subject,
+                            Grade = chunk.Metadata.Class,
+                            Chapter = chunk.Metadata.Chapter,
+                            ChunkText = chunk.Text.Length > 1000 ? chunk.Text.Substring(0, 1000) + "..." : chunk.Text,
+                            Source = fileName,
+                            UploadedFileId = 1, // Mock ID
+                            PineconeVectorId = chunk.Id,
+                            ChunkType = chunk.Metadata.ChunkType,
+                            WordCount = chunk.Metadata.WordCount,
+                            PageNumbers = string.Join(",", chunk.Metadata.PageNumbers),
+                            CreatedAt = chunk.CreatedAt
+                        };
+                        
+                        // Mock saving syllabus chunk
+                        await Task.Delay(10);
+                    }
+                    
+                    _logger.LogInformation($"📝 Created {chunks.Count} SyllabusChunk records");
+                    _logger.LogInformation("✅ SQL transaction completed successfully");
+                });
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "Error writing metadata to SQL");
+                throw;
+            }
+        }
+
+        private static async Task SimulateExecutionStrategy(Func<Task> operation)
+        {
+            // Mock execution strategy - replace with actual Entity Framework execution strategy
+            try
+            {
+                await operation();
+            }
+            catch (Exception)
+            {
+                // Simulate retry logic
+                await Task.Delay(1000);
+                await operation();
+            }
+        }
+
+        // STEP 5: Write normalized chunks and assets to Blob storage
+        private static async Task WriteToChunkStorage(List<SemanticChunk> chunks, List<PageBlock> pageBlocks, string fileName, ILogger log)
+        {
+            try
+            {
+                var storageData = new ChunkStorageData
+                {
+                    FileName = fileName,
+                    ProcessedAt = DateTime.UtcNow,
+                    SemanticChunks = chunks,
+                    PageBlocks = pageBlocks.Select(p => new StoragePageBlock
+                    {
+                        PageNumber = p.PageNumber,
+                        Text = p.Text,
+                        ImageCount = p.Images.Count,
+                        Width = p.Width,
+                        Height = p.Height
+                    }).ToList(),
+                    ImageAssets = pageBlocks.SelectMany(p => p.Images).ToList(),
+                    Statistics = new ProcessingStatistics
+                    {
+                        TotalPages = pageBlocks.Count,
+                        TotalChunks = chunks.Count,
+                        TotalImages = pageBlocks.Sum(p => p.Images.Count),
+                        TotalCharacters = chunks.Sum(c => c.Text.Length),
+                        ProcessingTimeMs = 0 // Would be calculated in real implementation
+                    }
+                };
+
+                // Serialize to JSON for cold storage
+                var jsonData = JsonSerializer.Serialize(storageData, new JsonSerializerOptions 
+                { 
+                    WriteIndented = true,
+                    PropertyNamingPolicy = JsonNamingPolicy.CamelCase
+                });
+
+                // Mock blob storage write
+                await WriteToBlobStorage(jsonData, fileName, log);
+                
+                _logger.LogInformation($"🗄️ Stored {jsonData.Length} characters of normalized data for {fileName}");
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "Error writing to chunk storage");
+                throw;
+            }
+        }
+
+        private static async Task WriteToBlobStorage(string jsonData, string fileName, ILogger log)
+        {
+            // Mock blob storage operation - replace with actual Azure Blob Storage
+            await Task.Delay(300);
+            
+            var blobName = $"processed-chunks/{Path.GetFileNameWithoutExtension(fileName)}-{DateTime.UtcNow:yyyyMMdd-HHmmss}.json";
+            _logger.LogInformation($"📤 Mock: Wrote chunk data to blob: {blobName}");
+        }
+    }
+
+    // Data models for the comprehensive processing pipeline
+    public class PageBlock
+    {
+        public int PageNumber { get; set; }
+        public string Text { get; set; } = string.Empty;
+        public List<ImageAsset> Images { get; set; } = new List<ImageAsset>();
+        public double Width { get; set; }
+        public double Height { get; set; }
+    }
+
+    public class ImageAsset
+    {
+        public string Id { get; set; } = string.Empty;
+        public int PageNumber { get; set; }
+        public int Index { get; set; }
+        public string Description { get; set; } = string.Empty;
+        public DateTime ExtractedAt { get; set; }
+    }
+
+    public class SemanticChunk
+    {
+        public string Id { get; set; } = string.Empty;
+        public int Index { get; set; }
+        public string Text { get; set; } = string.Empty;
+        public ChunkMetadata Metadata { get; set; } = new ChunkMetadata();
+        public DateTime CreatedAt { get; set; }
+    }
+
+    public class ChunkMetadata
+    {
+        public string Class { get; set; } = string.Empty;
+        public string Subject { get; set; } = string.Empty;
+        public string Chapter { get; set; } = string.Empty;
+        public string FileName { get; set; } = string.Empty;
+        public string ChunkType { get; set; } = string.Empty;
+        public int WordCount { get; set; }
+        public List<int> PageNumbers { get; set; } = new List<int>();
+    }
+
+    public class FileMetadata
+    {
+        public string FileName { get; set; } = string.Empty;
+        public string Class { get; set; } = string.Empty;
+        public string Subject { get; set; } = string.Empty;
+        public string Chapter { get; set; } = string.Empty;
+    }
+
+    public class PineconeVector
+    {
+        public string Id { get; set; } = string.Empty;
+        public List<float> Values { get; set; } = new List<float>();
+        public Dictionary<string, object> Metadata { get; set; } = new Dictionary<string, object>();
+    }
+
+    public class UploadedFile
+    {
+        public string FileName { get; set; } = string.Empty;
+        public string FilePath { get; set; } = string.Empty;
+        public DateTime UploadDate { get; set; }
+        public int EmbeddingDimension { get; set; }
+        public string EmbeddingVector { get; set; } = string.Empty;
+        public string Class { get; set; } = string.Empty;
+        public string Subject { get; set; } = string.Empty;
+        public string Chapter { get; set; } = string.Empty;
+        public int TotalChunks { get; set; }
+        public string ProcessingStatus { get; set; } = string.Empty;
+    }
+
+    public class SyllabusChunk
+    {
+        public string Subject { get; set; } = string.Empty;
+        public string Grade { get; set; } = string.Empty;
+        public string Chapter { get; set; } = string.Empty;
+        public string ChunkText { get; set; } = string.Empty;
+        public string Source { get; set; } = string.Empty;
+        public int UploadedFileId { get; set; }
+        public string PineconeVectorId { get; set; } = string.Empty;
+        public string ChunkType { get; set; } = string.Empty;
+        public int WordCount { get; set; }
+        public string PageNumbers { get; set; } = string.Empty;
+        public DateTime CreatedAt { get; set; }
+    }
+
+    public class ChunkStorageData
+    {
+        public string FileName { get; set; } = string.Empty;
+        public DateTime ProcessedAt { get; set; }
+        public List<SemanticChunk> SemanticChunks { get; set; } = new List<SemanticChunk>();
+        public List<StoragePageBlock> PageBlocks { get; set; } = new List<StoragePageBlock>();
+        public List<ImageAsset> ImageAssets { get; set; } = new List<ImageAsset>();
+        public ProcessingStatistics Statistics { get; set; } = new ProcessingStatistics();
+    }
+
+    public class StoragePageBlock
+    {
+        public int PageNumber { get; set; }
+        public string Text { get; set; } = string.Empty;
+        public int ImageCount { get; set; }
+        public double Width { get; set; }
+        public double Height { get; set; }
+    }
+
+    public class ProcessingStatistics
+    {
+        public int TotalPages { get; set; }
+        public int TotalChunks { get; set; }
+        public int TotalImages { get; set; }
+        public int TotalCharacters { get; set; }
+        public long ProcessingTimeMs { get; set; }
+    }
+}
